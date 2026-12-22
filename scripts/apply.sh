@@ -15,6 +15,9 @@ claude_source="$work_dir/CLAUDE.md"
 agents_source="$work_dir/AGENTS.md"
 claude_target="$DEST_HOME/.claude/CLAUDE.md"
 codex_target="$DEST_HOME/.codex/AGENTS.md"
+settings_source="$work_dir/settings.json"
+settings_target="$DEST_HOME/.claude/settings.json"
+review_hook="$REPO_ROOT/hooks/review-new-pr.sh"
 
 fail() {
     printf '%s\n' "$1" >&2
@@ -117,13 +120,73 @@ confirm_codex_destination() {
     fi
 }
 
+# Renders the user's settings with this repository's one PostToolUse entry
+# merged in, to $settings_source.
+#
+# The entry is owned by the script's basename: every PostToolUse hook whose
+# command ends in /review-new-pr.sh is removed, whatever its directory, along
+# with a matcher group that this empties, and the current entry is appended.
+# Everything else in the file is kept. Hook commands are run by a shell, so a
+# repository path with characters special to one is quoted.
+render_settings() {
+    existing_settings="$work_dir/existing-settings.json"
+
+    if [ -e "$settings_target" ]; then
+        cat "$settings_target" >"$existing_settings" || fail "Unable to read settings file: $settings_target"
+    else
+        printf '{}\n' >"$existing_settings"
+    fi
+
+    if ! jq -es 'length == 1 and (.[0] | type) == "object"' "$existing_settings" >/dev/null 2>&1; then
+        fail "Settings file is not a valid JSON object: $settings_target"
+    fi
+
+    # shellcheck disable=SC2016
+    if ! jq --arg script "$review_hook" '
+        def owned:
+            type == "object"
+            and (.command | type) == "string"
+            and (.command | test("/review-new-pr\\.sh[\"\u0027]?$"));
+
+        def without_owned:
+            if type == "object" and (.hooks | type) == "array" and any(.hooks[]; owned)
+            then .hooks |= map(select(owned | not)) | select(.hooks != [])
+            else .
+            end;
+
+        def shell_word:
+            if test("^[A-Za-z0-9_./@%+=:,-]+$") then . else @sh end;
+
+        .hooks.PostToolUse |= (
+            if . == null then []
+            elif type == "array" then map(without_owned)
+            else error("hooks.PostToolUse is not an array")
+            end
+            + [{
+                matcher: "Bash|mcp__.*__create_pull_request",
+                hooks: [{type: "command", command: ($script | shell_word), timeout: 30}]
+            }]
+        )
+    ' "$existing_settings" >"$settings_source"; then
+        fail "Unable to merge the pull request review hook into: $settings_target"
+    fi
+}
+
+# Prints the octal permissions of $1, with either GNU or BSD stat.
+file_mode() {
+    stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"
+}
+
+# Installs $1 at $2 through a temporary sibling and a rename. The result is
+# private to the user (0600) unless a mode is given as $3.
 install_file_atomically() {
     source=$1
     destination=$2
+    mode=${3:-600}
     destination_dir=$(dirname -- "$destination")
     temporary=$(mktemp "$destination_dir/.agent-dotfiles.XXXXXX") || fail "Unable to create temporary file for: $destination"
 
-    if ! cat "$source" >"$temporary" || ! mv -f "$temporary" "$destination"; then
+    if ! cat "$source" >"$temporary" || ! chmod "$mode" "$temporary" || ! mv -f "$temporary" "$destination"; then
         rm -f "$temporary"
         fail "Unable to install: $destination"
     fi
@@ -158,6 +221,12 @@ for topic in $TOPIC_FILES; do
         fail "Topic file is missing or unreadable: $topic_path"
     fi
 done
+if [ ! -f "$review_hook" ] || [ ! -x "$review_hook" ]; then
+    fail "Hook script is missing or not executable: $review_hook"
+fi
+if ! command -v jq >/dev/null 2>&1; then
+    fail 'jq is required to merge the Claude Code settings. Install it with brew install jq or see https://jqlang.org/download/.'
+fi
 
 {
     printf '%s\n\n' "$marker"
@@ -182,10 +251,17 @@ validate_parent "$AGENTS_FILE"
 validate_parent "$codex_target"
 validate_regular_destination "$claude_target"
 validate_regular_destination "$AGENTS_FILE"
+validate_regular_destination "$settings_target"
 
 confirm_regular_destination "$claude_target" "$claude_source"
 confirm_regular_destination "$AGENTS_FILE" "$agents_source"
 confirm_codex_destination
+
+render_settings
+settings_mode=600
+if [ -e "$settings_target" ]; then
+    settings_mode=$(file_mode "$settings_target") || fail "Unable to read permissions of: $settings_target"
+fi
 
 if ! mkdir -p "$(dirname -- "$claude_target")" "$(dirname -- "$AGENTS_FILE")" "$(dirname -- "$codex_target")"; then
     fail 'Unable to create destination directories.'
@@ -193,6 +269,7 @@ fi
 
 install_file_atomically "$claude_source" "$claude_target"
 install_file_atomically "$agents_source" "$AGENTS_FILE"
+install_file_atomically "$settings_source" "$settings_target" "$settings_mode"
 install_codex_symlink_atomically
 
 printf 'Applied Claude and Codex instructions from %s\n' "$REPO_ROOT"

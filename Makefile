@@ -22,4 +22,4 @@ test:
 		printf '%s\n' 'Bats Core 1.5+ is required. Install it with brew install bats-core or see https://github.com/bats-core/bats-core.' >&2; \
 		exit 1; \
 	fi; \
-	bats "$(REPO_ROOT)/tests/apply.bats"
+	bats "$(REPO_ROOT)/tests"
