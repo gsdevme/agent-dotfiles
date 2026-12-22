@@ -6,6 +6,7 @@ setup() {
   test_root=$(mktemp -d "${TMPDIR:-/tmp}/agent-dotfiles-test.XXXXXX")
   dest_home="$test_root/home"
   agents_file="$test_root/generated/AGENTS.md"
+  settings_file="$dest_home/.claude/settings.json"
 }
 
 teardown() {
@@ -64,10 +65,11 @@ expected_agents() {
 }
 
 make_fixture_repo() {
-  active_repo="$test_root/repo with spaces"
-  mkdir -p "$active_repo/scripts"
+  active_repo="$(cd "$test_root" && pwd -P)/repo with spaces"
+  mkdir -p "$active_repo/scripts" "$active_repo/hooks"
   cp "$repo_root/Makefile" "$active_repo/Makefile"
   cp "$repo_root/scripts/apply.sh" "$active_repo/scripts/apply.sh"
+  cp "$repo_root/hooks/review-new-pr.sh" "$active_repo/hooks/review-new-pr.sh"
   cp "$repo_root/models.md" "$active_repo/models.md"
   cp "$repo_root/commits.md" "$active_repo/commits.md"
   cp "$repo_root/task-starting.md" "$active_repo/task-starting.md"
@@ -275,4 +277,187 @@ make_fixture_repo() {
   cmp <(expected_claude) "$dest_home/.claude/CLAUDE.md"
   cmp <(expected_agents) "$agents_file"
   [ "$(readlink "$dest_home/.codex/AGENTS.md")" = "$agents_file" ]
+}
+
+settings_entry() {
+  jq -n --arg command "$1" '{
+    matcher: "Bash|mcp__.*__create_pull_request",
+    hooks: [{type: "command", command: $command, timeout: 30}]
+  }'
+}
+
+write_settings() {
+  mkdir -p "$dest_home/.claude"
+  cat >"$settings_file"
+}
+
+file_mode() {
+  stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"
+}
+
+assert_json_equal() {
+  diff <(jq -S . <<<"$1") <(jq -S . <<<"$2")
+}
+
+assert_nothing_installed() {
+  [ ! -e "$dest_home/.claude/CLAUDE.md" ]
+  [ ! -e "$agents_file" ]
+  [ ! -e "$dest_home/.codex/AGENTS.md" ]
+  [ ! -L "$dest_home/.codex/AGENTS.md" ]
+}
+
+@test "missing settings are created privately with only the review hook" {
+  run_apply
+
+  [ "$status" -eq 0 ]
+  expected=$(jq -n --argjson entry "$(settings_entry "$active_repo/hooks/review-new-pr.sh")" \
+    '{hooks: {PostToolUse: [$entry]}}')
+  assert_json_equal "$expected" "$(cat "$settings_file")"
+  [ "$(file_mode "$settings_file")" = 600 ]
+  [ ! -e "$dest_home/.claude/hooks" ]
+}
+
+@test "existing settings, hooks and permissions are preserved without prompting" {
+  write_settings <<'JSON'
+{
+  "model": "opus",
+  "permissions": {"allow": ["Bash(ls:*)"], "deny": []},
+  "hooks": {
+    "Stop": [{"hooks": [{"type": "command", "command": "/opt/tools/review-new-pr.sh"}]}],
+    "PostToolUse": [
+      {"matcher": "Edit", "hooks": [{"type": "command", "command": "/opt/tools/format.sh"}]},
+      {"matcher": "Write", "hooks": []},
+      {"matcher": "Bash", "hooks": [{"type": "prompt", "prompt": "Check it"}]}
+    ]
+  },
+  "emptyValue": null
+}
+JSON
+  chmod 640 "$settings_file"
+  expected=$(jq --argjson entry "$(settings_entry "$active_repo/hooks/review-new-pr.sh")" \
+    '.hooks.PostToolUse += [$entry]' "$settings_file")
+
+  run_apply_without_input
+
+  [ "$status" -eq 0 ]
+  assert_json_equal "$expected" "$(cat "$settings_file")"
+  [ "$(file_mode "$settings_file")" = 640 ]
+}
+
+@test "applying twice leaves byte-identical settings with one review hook" {
+  write_settings <<'JSON'
+{"zebra": 1, "alpha": {"nested": [1, 2.50, "\u00e9"]}, "hooks": {"PostToolUse": [{"matcher": "Edit", "hooks": []}]}}
+JSON
+  run_apply
+  [ "$status" -eq 0 ]
+  cp "$settings_file" "$test_root/first.json"
+
+  run_apply
+
+  [ "$status" -eq 0 ]
+  cmp "$test_root/first.json" "$settings_file"
+  [ "$(grep -c 'review-new-pr\.sh' "$settings_file")" -eq 1 ]
+}
+
+@test "stale review hooks at other paths are replaced and their empty groups dropped" {
+  write_settings <<'JSON'
+{"hooks": {"PostToolUse": [
+  {"matcher": "Bash", "hooks": [{"type": "command", "command": "$HOME/.claude/hooks/review-new-pr.sh", "timeout": 5}]},
+  {"matcher": "Bash", "hooks": [{"type": "command", "command": "'/old path/hooks/review-new-pr.sh'"}]}
+]}}
+JSON
+
+  run_apply
+
+  [ "$status" -eq 0 ]
+  assert_json_equal "[$(settings_entry "$active_repo/hooks/review-new-pr.sh")]" \
+    "$(jq '.hooks.PostToolUse' "$settings_file")"
+}
+
+@test "a matcher group shared with a stale review hook keeps its other hooks" {
+  write_settings <<'JSON'
+{"hooks": {"PostToolUse": [
+  {"matcher": "Bash", "hooks": [
+    {"type": "command", "command": "/opt/tools/audit.sh", "timeout": 9},
+    {"type": "command", "command": "/old/review-new-pr.sh"},
+    {"type": "command", "command": "/opt/tools/not-review-new-pr.sh"}
+  ]}
+]}}
+JSON
+  expected=$(jq --argjson entry "$(settings_entry "$active_repo/hooks/review-new-pr.sh")" \
+    '.hooks.PostToolUse | del(.[0].hooks[1]) + [$entry]' "$settings_file")
+
+  run_apply
+
+  [ "$status" -eq 0 ]
+  assert_json_equal "$expected" "$(jq '.hooks.PostToolUse' "$settings_file")"
+}
+
+@test "a repository path with spaces is registered as one shell word" {
+  make_fixture_repo
+
+  run_apply
+  [ "$status" -eq 0 ]
+  run_apply
+  [ "$status" -eq 0 ]
+  [ "$(jq '.hooks.PostToolUse | length' "$settings_file")" -eq 1 ]
+  command=$(jq -r '.hooks.PostToolUse[0].hooks[0].command' "$settings_file")
+  [ "$(sh -c "printf '%s\n' $command")" = "$active_repo/hooks/review-new-pr.sh" ]
+}
+
+@test "settings that are not one JSON object abort before anything is installed" {
+  for content in '{"hooks": ' '[]' '' '{} {}' '{"hooks": {"PostToolUse": {}}}' '{"hooks": "none"}'; do
+    printf '%s' "$content" | write_settings
+
+    run_apply
+
+    [ "$status" -ne 0 ]
+    grep -qF "$settings_file" <<<"$output"
+    [ "$(cat "$settings_file")" = "$content" ]
+    assert_nothing_installed
+  done
+}
+
+@test "invalid settings leave existing managed destinations unchanged" {
+  printf '{"hooks": ' | write_settings
+  mkdir -p "$(dirname "$agents_file")" "$dest_home/.codex"
+  for file in "$dest_home/.claude/CLAUDE.md" "$agents_file" "$dest_home/.codex/AGENTS.md"; do
+    printf '%s\nold\n' '<!-- managed-by: agent-dotfiles -->' >"$file"
+  done
+
+  run_apply
+
+  [ "$status" -ne 0 ]
+  grep -qF "Settings file is not a valid JSON object: $settings_file" <<<"$output"
+  for file in "$dest_home/.claude/CLAUDE.md" "$agents_file" "$dest_home/.codex/AGENTS.md"; do
+    [ ! -L "$file" ]
+    [ "$(cat "$file")" = "$(printf '%s\nold' '<!-- managed-by: agent-dotfiles -->')" ]
+  done
+}
+
+@test "a missing jq aborts before anything is installed" {
+  tools="$test_root/tools"
+  mkdir -p "$tools"
+  for tool in make sh mktemp rm; do
+    ln -s "$(command -v "$tool")" "$tools/$tool"
+  done
+
+  PATH="$tools" run_apply
+
+  [ "$status" -ne 0 ]
+  grep -qF 'jq is required' <<<"$output"
+  [ ! -e "$settings_file" ]
+  assert_nothing_installed
+}
+
+@test "a missing hook script aborts before anything is installed" {
+  make_fixture_repo
+  rm "$active_repo/hooks/review-new-pr.sh"
+
+  run_apply
+
+  [ "$status" -ne 0 ]
+  grep -qF "Hook script is missing or not executable: $active_repo/hooks/review-new-pr.sh" <<<"$output"
+  [ ! -e "$settings_file" ]
+  assert_nothing_installed
 }

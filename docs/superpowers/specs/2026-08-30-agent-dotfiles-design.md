@@ -35,6 +35,20 @@ Both generated documents begin with:
 Generated text, terminal output, and documentation use the tool-neutral name
 "agent dotfiles" and do not hardcode the repository's current directory name.
 
+## Claude Code hook
+
+`hooks/review-new-pr.sh` starts a background review of each pull request a
+Claude Code session opens. `make apply` registers it in
+`~/.claude/settings.json` by its absolute path in the repository, as the topic
+imports are, rather than copying it. Codex has no equivalent.
+
+The settings file is the user's own and carries no ownership marker, so
+`make apply` merges one `PostToolUse` entry with `jq` instead of rendering the
+file. Ownership is by the script's basename: hooks whose command ends in
+`/review-new-pr.sh` are removed, with any matcher group this empties, and the
+current entry is added. All other settings and the file's permissions are
+preserved, so the merge needs no prompt.
+
 ## Makefile interface
 
 The Makefile provides two public targets:
@@ -58,6 +72,7 @@ Before changing anything, it examines:
 - `~/.claude/CLAUDE.md`
 - the generated `.agents/AGENTS.md`
 - `~/.codex/AGENTS.md`
+- `~/.claude/settings.json`
 
 A missing destination is safe to create. A regular file whose first line is
 exactly the ownership marker, or an already-correct Codex symlink, is safe to
@@ -71,6 +86,9 @@ replacement. A broken symlink's raw target is printed and its diff uses
 `/dev/null` as the existing side. A negative response, end-of-file, or
 non-interactive invocation without input aborts with a nonzero status and
 leaves every destination unchanged.
+
+A missing `jq`, or a settings file that is not a valid JSON object, is an error
+found before installation begins.
 
 Directories or other unsupported destination types produce an error and are
 never replaced. All conflict decisions happen before installation begins, so
@@ -97,8 +115,11 @@ The suite covers:
 - rejection of an unmanaged conflict, including the displayed diff, nonzero
   exit, and absence of partial writes;
 - confirmed replacement of an unmanaged conflict;
-- safe behavior when stdin reaches EOF; and
-- errors for unsupported destination types.
+- safe behavior when stdin reaches EOF;
+- errors for unsupported destination types;
+- the settings merge: creation, preservation of unrelated settings and hooks,
+  replacement of a stale entry, idempotence, and rejection of invalid JSON; and
+- which tool calls the pull request review hook acts on, in its dry-run mode.
 
 The tests clean up only temporary directories they create themselves.
 
